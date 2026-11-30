@@ -1,0 +1,1621 @@
+"""C/C++: call edges follow fall-through / goto / case reachability.
+
+Unreachable CubeMX tails after a USER CODE `return;` must not become calls
+edges. Labels reachable via goto (and switch cases) must still be extracted.
+Static infinite loops without an exit share the terminal rule with return.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from graphify.extract import extract
+from graphify.extractors.engine import (
+    get_c_cpp_unreachable_warnings,
+    set_c_cpp_unreachable_warnings,
+)
+
+
+def _real(tmp_path: Path) -> Path:
+    return Path(os.path.realpath(tmp_path))
+
+
+def _call_targets(result: dict, caller_label: str) -> set[str]:
+    by_id = {n["id"]: n for n in result["nodes"]}
+    callers = [n for n in result["nodes"] if n.get("label") == caller_label]
+    assert len(callers) == 1, callers
+    caller_id = callers[0]["id"]
+    out: set[str] = set()
+    for e in result["edges"]:
+        if e.get("relation") != "calls":
+            continue
+        if e.get("source") != caller_id and e.get("_src") != caller_id:
+            continue
+        tgt = e.get("target") or e.get("_tgt")
+        lab = by_id.get(tgt, {}).get("label", tgt)
+        out.add(lab)
+    return out
+
+
+@pytest.fixture(autouse=True)
+def _restore_unreachable_warning_flag():
+    """Restore the module flag after each test; do not force it on.
+
+    Forcing True here would hide regressions of the documented default
+    (``_C_CPP_WARN_UNREACHABLE = True``).
+    """
+    prev = get_c_cpp_unreachable_warnings()
+    yield
+    set_c_cpp_unreachable_warnings(prev)
+
+
+@pytest.mark.parametrize("suffix,lang", [(".c", "C"), (".cpp", "C++")])
+def test_unconditional_return_skips_later_calls(tmp_path: Path, suffix: str, lang: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    eth = root / f"eth{suffix}"
+    main.write_text(
+        "void Error_Handler(void) { for (;;) {} }\n"
+        "void keep_alive(void) {}\n"
+        "void eth_phy_config(void) {}\n",
+        encoding="utf-8",
+    )
+    eth.write_text(
+        "void Error_Handler(void);\n"
+        "void keep_alive(void);\n"
+        "void eth_phy_config(void);\n"
+        "void low_level_init(void) {\n"
+        "  eth_phy_config();\n"
+        "  return;\n"
+        "  keep_alive();\n"
+        "  Error_Handler();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, eth], root=root, cache_root=root)
+    assert not result.get("error"), result.get("error")
+    targets = _call_targets(result, "low_level_init()")
+    assert "eth_phy_config()" in targets, (lang, targets)
+    assert "Error_Handler()" not in targets, (lang, targets)
+    assert "keep_alive()" not in targets, (lang, targets)
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_return_inside_if_does_not_skip_following_sibling(tmp_path: Path, suffix: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void Error_Handler(void) {}\n"
+        "void after_if(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void Error_Handler(void);\n"
+        "void after_if(void);\n"
+        "int flag;\n"
+        "void f(void) {\n"
+        "  if (flag) {\n"
+        "    Error_Handler();\n"
+        "    return;\n"
+        "  }\n"
+        "  after_if();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "Error_Handler()" in targets
+    assert "after_if()" in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_return_inside_preproc_if_skips_later_siblings(tmp_path: Path, suffix: str) -> None:
+    """CubeMX: USER CODE return and dead Error_Handler share a #if body."""
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    eth = root / f"eth{suffix}"
+    main.write_text(
+        "void Error_Handler(void) {}\n"
+        "void eth_phy_config(void) {}\n",
+        encoding="utf-8",
+    )
+    eth.write_text(
+        "void Error_Handler(void);\n"
+        "void eth_phy_config(void);\n"
+        "#define FEATURE 1\n"
+        "void low_level_init(void) {\n"
+        "#if FEATURE\n"
+        "  eth_phy_config();\n"
+        "  return;\n"
+        "  Error_Handler();\n"
+        "#endif\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, eth], root=root, cache_root=root)
+    targets = _call_targets(result, "low_level_init()")
+    assert "eth_phy_config()" in targets
+    assert "Error_Handler()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_call_inside_return_expression_is_kept(tmp_path: Path, suffix: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "int compute(void) { return 1; }\n"
+        "void dead(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "int compute(void);\n"
+        "void dead(void);\n"
+        "int f(void) {\n"
+        "  return compute();\n"
+        "  dead();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "compute()" in targets
+    assert "dead()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_goto_cleanup_after_return_keeps_label_calls(tmp_path: Path, suffix: str) -> None:
+    """Copilot #5338: return stops fall-through; goto cleanup still reaches release/finish."""
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void release(void) {}\n"
+        "void finish(void) {}\n"
+        "void early(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void release(void);\n"
+        "void finish(void);\n"
+        "void early(void);\n"
+        "void f(int fail) {\n"
+        "  if (fail) goto cleanup;\n"
+        "  early();\n"
+        "  return;\n"
+        "cleanup:\n"
+        "  release();\n"
+        "  finish();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "early()" in targets
+    assert "release()" in targets
+    assert "finish()" in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_goto_after_return_inside_if_does_not_revive_label(tmp_path: Path, suffix: str) -> None:
+    """#5338 P2: unreachable goto nested after return must not activate cleanup."""
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void release(void) {}\n"
+        "void alive(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void release(void);\n"
+        "void alive(void);\n"
+        "void f(int fail) {\n"
+        "  if (fail) {\n"
+        "    return;\n"
+        "    goto cleanup;\n"
+        "  }\n"
+        "  alive();\n"
+        "  return;\n"
+        "cleanup:\n"
+        "  release();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "alive()" in targets
+    assert "release()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_sibling_goto_after_return_does_not_revive_label(tmp_path: Path, suffix: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text("void release(void) {}\n", encoding="utf-8")
+    body.write_text(
+        "void release(void);\n"
+        "void f(void) {\n"
+        "  return;\n"
+        "  goto cleanup;\n"
+        "cleanup:\n"
+        "  release();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    assert "release()" not in _call_targets(result, "f()")
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_label_without_goto_after_return_stays_dead(tmp_path: Path, suffix: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void alive(void) {}\n"
+        "void dead(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void alive(void);\n"
+        "void dead(void);\n"
+        "void f(void) {\n"
+        "  alive();\n"
+        "  return;\n"
+        "orphan:\n"
+        "  dead();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "alive()" in targets
+    assert "dead()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_switch_case_after_return_in_prior_case_is_kept(tmp_path: Path, suffix: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void a(void) {}\n"
+        "void b(void) {}\n"
+        "void after(void) {}\n"
+        "void dead(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void a(void);\n"
+        "void b(void);\n"
+        "void after(void);\n"
+        "void dead(void);\n"
+        "void f(int x) {\n"
+        "  switch (x) {\n"
+        "  case 1:\n"
+        "    a();\n"
+        "    return;\n"
+        "    dead();\n"
+        "  case 2:\n"
+        "    b();\n"
+        "    break;\n"
+        "  }\n"
+        "  after();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "a()" in targets
+    assert "b()" in targets
+    assert "after()" in targets
+    assert "dead()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_static_infinite_while_skips_following_calls(tmp_path: Path, suffix: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void dead(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void dead(void);\n"
+        "void f(void) {\n"
+        "  while (1) {\n"
+        "    tick();\n"
+        "  }\n"
+        "  dead();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "tick()" in targets
+    assert "dead()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("cond", ["2", "0x2", "0xff", "2u", "2ul", "-1"])
+def test_nonzero_constant_while_skips_following_calls(
+    tmp_path: Path, suffix: str, cond: str
+) -> None:
+    """Nonzero integer conditions are static-infinite like while(1) (#5338 P2)."""
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void dead(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void dead(void);\n"
+        "void f(void) {\n"
+        f"  while ({cond}) {{\n"
+        "    tick();\n"
+        "  }\n"
+        "  dead();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "tick()" in targets, (cond, targets)
+    assert "dead()" not in targets, (cond, targets)
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("cond", ["0", "0x0", "0u", "-0"])
+def test_zero_constant_while_keeps_following_calls(
+    tmp_path: Path, suffix: str, cond: str
+) -> None:
+    """while(0) can finish; fall-through after the loop stays reachable."""
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void after(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void after(void);\n"
+        "void f(void) {\n"
+        f"  while ({cond}) {{\n"
+        "    tick();\n"
+        "  }\n"
+        "  after();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "after()" in targets, (cond, targets)
+
+
+def test_c_while_true_variable_keeps_following_calls(tmp_path: Path) -> None:
+    """C ``true`` may be an ordinary variable; do not treat as infinite (#5338 P2)."""
+    root = _real(tmp_path)
+    main = root / "main.c"
+    body = root / "body.c"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void after(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void after(void);\n"
+        "void f(void) {\n"
+        "  int true = 0;\n"
+        "  while (true) {\n"
+        "    tick();\n"
+        "  }\n"
+        "  after();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "tick()" in targets
+    assert "after()" in targets
+
+
+def test_c_while_true_spelling_keeps_following_calls(tmp_path: Path) -> None:
+    """C ``while (true)`` is not trusted without preprocess (e.g. stdbool.h)."""
+    root = _real(tmp_path)
+    main = root / "main.c"
+    body = root / "body.c"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void after(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void after(void);\n"
+        "void f(void) {\n"
+        "  while (true) {\n"
+        "    tick();\n"
+        "  }\n"
+        "  after();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "tick()" in targets
+    assert "after()" in targets
+
+
+def test_cpp_while_true_skips_following_calls(tmp_path: Path) -> None:
+    """C++ ``true`` is a keyword — static infinite loop still cuts fall-through."""
+    root = _real(tmp_path)
+    main = root / "main.cpp"
+    body = root / "body.cpp"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void dead(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void dead(void);\n"
+        "void f(void) {\n"
+        "  while (true) {\n"
+        "    tick();\n"
+        "  }\n"
+        "  dead();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "tick()" in targets
+    assert "dead()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_static_infinite_for_skips_following_calls(tmp_path: Path, suffix: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void dead(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void dead(void);\n"
+        "void f(void) {\n"
+        "  for (;;) {\n"
+        "    tick();\n"
+        "  }\n"
+        "  dead();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "tick()" in targets
+    assert "dead()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_infinite_while_with_break_keeps_following_calls(tmp_path: Path, suffix: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void after(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void after(void);\n"
+        "int flag;\n"
+        "void f(void) {\n"
+        "  while (1) {\n"
+        "    tick();\n"
+        "    if (flag) break;\n"
+        "  }\n"
+        "  after();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "tick()" in targets
+    assert "after()" in targets
+
+
+# Loop-body layouts → whether after-loop calls stay extracted.
+# keep_after=True means a reachable break (or equivalent) reopens fall-through.
+_INFINITE_BREAK_LAYOUTS: dict[str, tuple[str, bool]] = {
+    "break_after_return": (
+        "while (1) {\n    tick();\n    return;\n    break;\n  }",
+        False,
+    ),
+    "break_after_return_for": (
+        "for (;;) {\n    tick();\n    return;\n    break;\n  }",
+        False,
+    ),
+    "plain_break_after_tick": (
+        "while (1) {\n    tick();\n    break;\n  }",
+        True,
+    ),
+    "conditional_break": (
+        "while (1) {\n    tick();\n    if (flag) break;\n  }",
+        True,
+    ),
+    "break_in_else_after_return_then": (
+        "while (1) {\n    if (flag) {\n      return;\n    } else {\n      break;\n    }\n  }",
+        True,
+    ),
+    "break_only_after_return_in_then": (
+        "while (1) {\n    if (flag) {\n      return;\n      break;\n    }\n    tick();\n  }",
+        False,
+    ),
+    "nested_while_break_does_not_leave_outer": (
+        "while (1) {\n    tick();\n    while (1) {\n      break;\n    }\n  }",
+        False,
+    ),
+    "return_only": (
+        "while (1) {\n    tick();\n    return;\n  }",
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("layout", list(_INFINITE_BREAK_LAYOUTS))
+def test_infinite_loop_break_reachability_layouts(
+    tmp_path: Path, suffix: str, layout: str
+) -> None:
+    """Permanence uses body reachability: only reachable breaks reopen after-loop calls."""
+    loop_src, keep_after = _INFINITE_BREAK_LAYOUTS[layout]
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void after(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void after(void);\n"
+        "int flag;\n"
+        "void f(void) {\n"
+        f"  {loop_src}\n"
+        "  after();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    if "tick()" in loop_src:
+        assert "tick()" in targets, (layout, targets)
+    if keep_after:
+        assert "after()" in targets, (layout, targets)
+    else:
+        assert "after()" not in targets, (layout, targets)
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_infinite_while_with_return_skips_following_calls(tmp_path: Path, suffix: str) -> None:
+    """return leaves the function; after() is not fall-through-reachable."""
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void after(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void after(void);\n"
+        "int flag;\n"
+        "void f(void) {\n"
+        "  while (1) {\n"
+        "    tick();\n"
+        "    if (flag) return;\n"
+        "  }\n"
+        "  after();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "tick()" in targets
+    assert "after()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_infinite_while_goto_cleanup_skips_after_keeps_release(tmp_path: Path, suffix: str) -> None:
+    """goto opens the label set; after() between loop and label stays dead."""
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void tick(void) {}\n"
+        "void after(void) {}\n"
+        "void release(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void tick(void);\n"
+        "void after(void);\n"
+        "void release(void);\n"
+        "int fail;\n"
+        "void f(void) {\n"
+        "  while (1) {\n"
+        "    tick();\n"
+        "    if (fail) goto cleanup;\n"
+        "  }\n"
+        "  after();\n"
+        "cleanup:\n"
+        "  release();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "tick()" in targets
+    assert "release()" in targets
+    assert "after()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_nested_goto_label_inside_if_after_return(tmp_path: Path, suffix: str) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text(
+        "void release(void) {}\n"
+        "void finish(void) {}\n"
+        "void before_label(void) {}\n",
+        encoding="utf-8",
+    )
+    body.write_text(
+        "void release(void);\n"
+        "void finish(void);\n"
+        "void before_label(void);\n"
+        "void f(int fail) {\n"
+        "  if (fail) goto cleanup;\n"
+        "  return;\n"
+        "  if (0) {\n"
+        "    before_label();\n"
+        "  cleanup:\n"
+        "    release();\n"
+        "    finish();\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([main, body], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert "release()" in targets
+    assert "finish()" in targets
+    assert "before_label()" not in targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_unreachable_warning_default_on_and_toggle(tmp_path: Path, suffix: str, capsys: pytest.CaptureFixture[str]) -> None:
+    root = _real(tmp_path)
+    main = root / f"main{suffix}"
+    body = root / f"body{suffix}"
+    main.write_text("void dead(void) {}\n", encoding="utf-8")
+    body.write_text(
+        "void dead(void);\n"
+        "void f(void) {\n"
+        "  return;\n"
+        "  dead();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    # Documented default is ON — do not call set(...True) before this extract.
+    assert get_c_cpp_unreachable_warnings() is True
+    extract([main, body], root=root, cache_root=root)
+    err_on = capsys.readouterr().err
+    assert "fall-through-unreachable" in err_on
+    # Disclaimer phrase only (not a loose 'asm' substring).
+    assert "assembler jumps" in err_on
+
+    set_c_cpp_unreachable_warnings(False)
+    assert get_c_cpp_unreachable_warnings() is False
+    # Fresh cache_root leaf so extract runs again
+    root2 = root / "off"
+    root2.mkdir()
+    main2 = root2 / f"main{suffix}"
+    body2 = root2 / f"body{suffix}"
+    main2.write_text(main.read_text(encoding="utf-8"), encoding="utf-8")
+    body2.write_text(body.read_text(encoding="utf-8"), encoding="utf-8")
+    extract([main2, body2], root=root2, cache_root=root2)
+    err_off = capsys.readouterr().err
+    assert "fall-through-unreachable" not in err_off
+
+
+_ALT_BRANCHES = {
+    "else": (
+        "#if FEATURE\n  a();\n  return;\n  dead();\n"
+        "#else\n  b();\n#endif\n",
+        {"a()", "b()"},
+    ),
+    "elif-chain": (
+        "#if FEATURE\n  a();\n  return;\n  dead();\n"
+        "#elif OTHER\n  c();\n  return;\n  dead2();\n"
+        "#else\n  b();\n#endif\n",
+        {"a()", "b()", "c()"},
+    ),
+    "ifdef-else": (
+        "#ifdef FEATURE\n  a();\n  return;\n  dead();\n"
+        "#else\n  b();\n#endif\n",
+        {"a()", "b()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_ALT_BRANCHES))
+def test_return_in_preproc_branch_keeps_alternate_branches(
+    tmp_path: Path, suffix: str, case: str
+) -> None:
+    """#5357: #elif / #else are other build configs, not code after the return."""
+    body, live = _ALT_BRANCHES[case]
+    root = _real(tmp_path)
+    src = root / f"f{suffix}"
+    src.write_text(
+        "".join(f"void {n}(void) {{}}\n" for n in ("a", "b", "c", "dead", "dead2", "after"))
+        + "void f(void) {\n" + body + "  after();\n}\n",
+        encoding="utf-8",
+    )
+    result = extract([src], root=root, cache_root=root)
+    targets = _call_targets(result, "f()")
+    assert live | {"after()"} <= targets
+    assert not {"dead()", "dead2()"} & targets
+
+
+# ---------------------------------------------------------------------------
+# Function-level label activation: a reachable goto opens its label wherever it
+# sits, and reachability flows on from there (break out, loop back edge, code
+# after the loop). Unreachable gotos never open anything.
+# ---------------------------------------------------------------------------
+
+_CALLEES = (
+    "a", "b", "head", "body", "more", "after", "release", "dead", "one", "two",
+    "check", "inside", "q", "r", "tick",
+)
+
+
+def _targets_for(tmp_path: Path, suffix: str, fn_src: str) -> set[str]:
+    root = _real(tmp_path)
+    src = root / f"f{suffix}"
+    src.write_text(
+        "".join(f"void {n}(void) {{}}\n" for n in _CALLEES) + fn_src,
+        encoding="utf-8",
+    )
+    result = extract([src], root=root, cache_root=root)
+    return _call_targets(result, "f()")
+
+
+_LABEL_FLOW_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    # #5338 P2: the goto lands on a label nested in an if inside while (1); the
+    # break there leaves the loop, so after() is reachable.
+    "goto_reached_nested_break_leaves_loop": (
+        "  while (1) {\n"
+        "    tick();\n"
+        "    if (x) goto L;\n"
+        "    return;\n"
+        "    if (y) { L: more(); break; }\n"
+        "  }\n"
+        "  after();\n",
+        {"tick()", "more()", "after()"},
+        set(),
+    ),
+    # Jumping into a loop the fall-through never reaches: the back edge makes
+    # the body before the label reachable, and a non-constant loop exits.
+    "goto_into_dead_loop_back_edge_and_exit": (
+        "  if (x) goto inside;\n"
+        "  return;\n"
+        "  while (y) {\n"
+        "    head();\n"
+        "  inside:\n"
+        "    body();\n"
+        "  }\n"
+        "  after();\n",
+        {"head()", "body()", "after()"},
+        set(),
+    ),
+    "goto_into_dead_infinite_loop_with_break": (
+        "  if (x) goto inside;\n"
+        "  return;\n"
+        "  while (1) {\n"
+        "    head();\n"
+        "  inside:\n"
+        "    body();\n"
+        "    if (y) break;\n"
+        "  }\n"
+        "  after();\n",
+        {"head()", "body()", "after()"},
+        set(),
+    ),
+    "goto_into_dead_infinite_loop_without_break": (
+        "  if (x) goto inside;\n"
+        "  return;\n"
+        "  while (1) {\n"
+        "    head();\n"
+        "  inside:\n"
+        "    body();\n"
+        "  }\n"
+        "  after();\n",
+        {"head()", "body()"},
+        {"after()"},
+    ),
+    # The goto that opens `first` is only found after `first` is passed, so a
+    # second pass is needed.
+    "backward_goto_needs_second_pass": (
+        "  if (x) goto second;\n"
+        "  return;\n"
+        "first:\n"
+        "  one();\n"
+        "  return;\n"
+        "second:\n"
+        "  two();\n"
+        "  goto first;\n",
+        {"one()", "two()"},
+        set(),
+    ),
+    # Only the label is entered: the dead if's own condition is not evaluated.
+    "dead_if_condition_skipped_label_inside_kept": (
+        "  if (x) goto L;\n"
+        "  return;\n"
+        "  if (y) { check(); L: inside(); }\n",
+        {"inside()"},
+        {"check()"},
+    ),
+    "goto_in_dead_code_opens_nothing": (
+        "  a();\n"
+        "  return;\n"
+        "  goto L;\n"
+        "  dead();\n"
+        "L:\n"
+        "  release();\n",
+        {"a()"},
+        {"dead()", "release()"},
+    ),
+    "do_while_one_without_break_cuts_after": (
+        "  do {\n"
+        "    tick();\n"
+        "  } while (1);\n"
+        "  after();\n",
+        {"tick()"},
+        {"after()"},
+    ),
+    "do_while_one_with_break_keeps_after": (
+        "  do {\n"
+        "    tick();\n"
+        "    if (x) break;\n"
+        "  } while (1);\n"
+        "  after();\n",
+        {"tick()", "after()"},
+        set(),
+    ),
+    "do_while_zero_keeps_after": (
+        "  do {\n"
+        "    tick();\n"
+        "  } while (0);\n"
+        "  after();\n",
+        {"tick()", "after()"},
+        set(),
+    ),
+    # A case wrapped in #if is still a switch entry, even after a returning case.
+    "case_inside_preproc_if_in_switch": (
+        "  switch (x) {\n"
+        "  case 0:\n"
+        "    return;\n"
+        "    dead();\n"
+        "#if FEATURE\n"
+        "  case 1:\n"
+        "    q();\n"
+        "    break;\n"
+        "#endif\n"
+        "  default:\n"
+        "    r();\n"
+        "  }\n"
+        "  after();\n",
+        {"q()", "r()", "after()"},
+        {"dead()"},
+    ),
+    "continue_in_infinite_loop_does_not_exit": (
+        "  for (;;) {\n"
+        "    tick();\n"
+        "    if (x) continue;\n"
+        "    body();\n"
+        "  }\n"
+        "  after();\n",
+        {"tick()", "body()"},
+        {"after()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_LABEL_FLOW_CASES))
+def test_label_activation_flows_through_loops(
+    tmp_path: Path, suffix: str, case: str
+) -> None:
+    body, live, dead = _LABEL_FLOW_CASES[case]
+    targets = _targets_for(
+        tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "}\n"
+    )
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+_COMPUTED_GOTO_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    # #5338 review: `goto *p;` may land on the address-taken label after return.
+    "pointer": (
+        "  void *p = &&cleanup;\n"
+        "  a();\n"
+        "  if (x) goto *p;\n"
+        "  return;\n"
+        "cleanup:\n"
+        "  release();\n",
+        {"a()", "release()"},
+        set(),
+    ),
+    # `goto *table[i];` parses as an ERROR node; it still opens the labels.
+    "table": (
+        "  static void *table[] = { &&one_l, &&two_l };\n"
+        "  if (x) goto *table[y];\n"
+        "  return;\n"
+        "one_l:\n"
+        "  one();\n"
+        "  return;\n"
+        "two_l:\n"
+        "  two();\n",
+        {"one()", "two()"},
+        set(),
+    ),
+    # Only labels whose address is taken can be computed-goto targets.
+    "label_without_address_stays_dead": (
+        "  void *p = &&cleanup;\n"
+        "  if (x) goto *p;\n"
+        "  return;\n"
+        "other:\n"
+        "  dead();\n"
+        "cleanup:\n"
+        "  release();\n",
+        {"release()"},
+        {"dead()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_COMPUTED_GOTO_CASES))
+def test_computed_goto_opens_address_taken_labels(
+    tmp_path: Path, suffix: str, case: str
+) -> None:
+    body, live, dead = _COMPUTED_GOTO_CASES[case]
+    targets = _targets_for(
+        tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "}\n"
+    )
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+def test_cpp_lambda_return_only_ends_the_lambda(tmp_path: Path) -> None:
+    """A return inside a lambda body cuts the lambda's tail, not the caller's."""
+    targets = _targets_for(
+        tmp_path,
+        ".cpp",
+        "void f(void) {\n"
+        "  auto l = []() {\n"
+        "    a();\n"
+        "    return;\n"
+        "    dead();\n"
+        "  };\n"
+        "  after();\n"
+        "}\n",
+    )
+    assert {"a()", "after()"} <= targets
+    assert "dead()" not in targets
+
+
+# Preprocessor branches that split one statement leave its real body stranded
+# after a parse error; tree-sitter then sees a bare block that always returns.
+# Patterns taken from STM32 HAL sources (HAL_PWREx_ConfigSupply, HAL_SAI_Init).
+_SPLIT_BY_PREPROC_CASES: dict[str, str] = {
+    "if_condition_per_branch": (
+        "#if defined(FEATURE)\n"
+        "  if (x == 0U)\n"
+        "#else\n"
+        "  if (y != 1)\n"
+        "#endif /* FEATURE */\n"
+        "  {\n"
+        "    if (x) { return; } else { return; }\n"
+        "  }\n"
+        "  after();\n"
+    ),
+    "else_if_chain_with_wrapped_link": (
+        "  if (x)\n"
+        "  {\n"
+        "    a();\n"
+        "  }\n"
+        "#if defined(FEATURE)\n"
+        "  else if (y)\n"
+        "  {\n"
+        "    b();\n"
+        "  }\n"
+        "#endif /* FEATURE */\n"
+        "  else\n"
+        "  {\n"
+        "    return;\n"
+        "  }\n"
+        "  after();\n"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case,suffix",
+    [
+        ("if_condition_per_branch", ".c"),
+        ("if_condition_per_branch", ".cpp"),
+        # tree-sitter-cpp loses `after();` out of the function body here, so
+        # only the C parse (the HAL case) can keep it.
+        ("else_if_chain_with_wrapped_link", ".c"),
+    ],
+)
+def test_block_after_parse_error_does_not_cut_fall_through(
+    tmp_path: Path, suffix: str, case: str
+) -> None:
+    targets = _targets_for(
+        tmp_path,
+        suffix,
+        "int x, y;\nvoid f(void) {\n" + _SPLIT_BY_PREPROC_CASES[case] + "}\n",
+    )
+    assert "after()" in targets, (case, targets)
+
+
+_REGION_LABEL_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    # #5338 review: only the lambda takes &&L, so the outer computed goto must
+    # not open the outer, unreachable L.
+    "lambda_address_does_not_open_outer_label": (
+        "  void *p = &&M;\n"
+        "  auto g = [] { void *q = &&L; goto *q; L: inside(); };\n"
+        "  goto *p;\n"
+        "  return;\n"
+        "  L: dead();\n"
+        "  M: a();\n",
+        {"a()", "inside()"},
+        {"dead()"},
+    ),
+    # A lambda's &&M must not narrow the outer computed goto either: with no
+    # outer address taken, it may land on every outer label.
+    "lambda_address_does_not_hide_outer_labels": (
+        "  auto g = [] { void *q = &&M; goto *q; M: inside(); };\n"
+        "  void *p = (void *)x;\n"
+        "  goto *p;\n"
+        "  return;\n"
+        "  L: release();\n",
+        {"inside()", "release()"},
+        set(),
+    ),
+    # A lambda's goto jumps inside the lambda only.
+    "lambda_goto_does_not_open_outer_label": (
+        "  auto g = [] { goto L; L: inside(); };\n"
+        "  return;\n"
+        "  L: dead();\n",
+        {"inside()"},
+        {"dead()"},
+    ),
+    # GNU statement expressions share the function's labels: a goto inside
+    # one may leave for an outer label.
+    "statement_expression_goto_leaves_for_outer_label": (
+        "  int v = ({ if (x) goto fail; 1; });\n"
+        "  a();\n"
+        "  return;\n"
+        "  fail: release();\n",
+        {"a()", "release()"},
+        set(),
+    ),
+    "statement_expression_computed_goto": (
+        "  void *p = &&fail;\n"
+        "  int v = ({ goto *p; 0; });\n"
+        "  return;\n"
+        "  fail: release();\n",
+        {"release()"},
+        set(),
+    ),
+    "unreachable_statement_expression_opens_nothing": (
+        "  return;\n"
+        "  { int v = ({ if (x) goto fail; 1; }); }\n"
+        "  fail: dead();\n",
+        set(),
+        {"dead()"},
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case,suffix",
+    [
+        *((c, ".cpp") for c in _REGION_LABEL_CASES if c.startswith("lambda")),
+        *(
+            (c, s)
+            for c in _REGION_LABEL_CASES
+            if not c.startswith("lambda")
+            for s in (".c", ".cpp")
+        ),
+    ],
+)
+def test_label_scope_of_nested_regions(tmp_path: Path, suffix: str, case: str) -> None:
+    body, live, dead = _REGION_LABEL_CASES[case]
+    targets = _targets_for(
+        tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "}\n"
+    )
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+# GNU statement expressions are part of the enclosing function: what they do to
+# the control flow acts on the code around them (#5338 review).
+_STATEMENT_EXPRESSION_FLOW_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    "goto_after_return_opens_nothing": (
+        "  int v; v = ({ a(); return; goto fail; 1; });\n"
+        "  return;\n"
+        "  fail: dead();\n",
+        {"a()"},
+        {"dead()"},
+    ),
+    "computed_goto_after_return_opens_nothing": (
+        "  void *p = &&fail;\n"
+        "  ({ a(); return; goto *p; 1; });\n"
+        "  return;\n"
+        "  fail: dead();\n",
+        {"a()"},
+        {"dead()"},
+    ),
+    "return_ends_the_function": (
+        "  a();\n  ({ return; 1; });\n  dead();\n",
+        {"a()"},
+        {"dead()"},
+    ),
+    "infinite_loop_cuts_after": (
+        "  ({ while (1) { a(); } 1; });\n  dead();\n",
+        {"a()"},
+        {"dead()"},
+    ),
+    "break_leaves_enclosing_loop": (
+        "  while (1) { a(); ({ if (x) break; 1; }); body(); }\n  after();\n",
+        {"a()", "body()", "after()"},
+        set(),
+    ),
+    "nested_break_leaves_enclosing_loop": (
+        "  while (1) { ({ ({ if (x) break; 1; }); 1; }); }\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "break_of_inner_loop_stays_inside": (
+        "  while (1) { ({ while (x) { break; } 1; }); a(); }\n  dead();\n",
+        {"a()"},
+        {"dead()"},
+    ),
+    "break_of_inner_switch_stays_inside": (
+        "  while (1) { ({ switch (x) { case 1: case 2: { a(); } break; default: ; } 1; }); }\n"
+        "  dead();\n",
+        {"a()"},
+        {"dead()"},
+    ),
+    "continue_reaches_do_condition": (
+        "  do { ({ if (x) continue; 1; }); return; } while (check(), y);\n  after();\n",
+        {"check()", "after()"},
+        set(),
+    ),
+    "continue_reaches_for_update": (
+        "  for (; x; tick()) { ({ if (y) continue; 1; }); return; }\n  after();\n",
+        {"tick()", "after()"},
+        set(),
+    ),
+    "break_in_case_leaves_switch": (
+        "  switch (x) { case 1: ({ if (y) break; 1; }); return; default: return; }\n"
+        "  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "break_in_inner_condition_leaves_outer_loop": (
+        "  while (1) { while (({ if (x) break; y; })) { a(); } }\n  after();\n",
+        {"a()", "after()"},
+        set(),
+    ),
+    "return_in_condition_cuts_both_arms": (
+        "  if (({ a(); return; 1; })) { dead(); } else { inside(); }\n  q();\n",
+        {"a()"},
+        {"dead()", "inside()", "q()"},
+    ),
+    "right_of_and_may_not_run": (
+        "  x && ({ return; 1; });\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "one_arm_of_conditional_may_return": (
+        "  x ? ({ return; 1; }) : 0;\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "both_arms_of_conditional_return": (
+        "  x ? ({ return; 1; }) : ({ return; 1; });\n  dead();\n",
+        set(),
+        {"dead()"},
+    ),
+    "sizeof_operand_is_not_evaluated": (
+        "  (void)sizeof(({ return; 1; }));\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "macro_argument_may_not_be_evaluated": (
+        "  MAYBE(({ return; 1; }));\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "goto_inside_to_its_own_label": (
+        "  ({ goto L; dead(); L: a(); 1; });\n  after();\n",
+        {"a()", "after()"},
+        {"dead()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_STATEMENT_EXPRESSION_FLOW_CASES))
+def test_statement_expression_flow_is_the_functions_flow(
+    tmp_path: Path, suffix: str, case: str
+) -> None:
+    body, live, dead = _STATEMENT_EXPRESSION_FLOW_CASES[case]
+    targets = _targets_for(
+        tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "}\n"
+    )
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+# Macros are not expanded; tree-sitter misreads the ones that carry control flow.
+_MACRO_FLOW_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    # LwIP: LWIP_ERROR("msg", cond, set_errno(e); done_socket(s); return -1;);
+    "return_in_macro_argument": (
+        "  CHK(x != 0, a(); b(); return;);\n"
+        "  CHK(y, a(); return;);\n"
+        "  after();\n",
+        {"a()", "after()"},
+        set(),
+    ),
+    "return_in_multi_line_macro_argument": (
+        "  CHK(x != 0,\n      a(); b(); return;);\n  after();\n",
+        {"a()", "after()"},
+        set(),
+    ),
+    # LwIP: LWIP_ERROR("msg", cond, res = ERR_ARG; goto done);
+    "goto_in_macro_argument": (
+        "  CHK(x, a(); goto done);\n"
+        "  body();\n"
+        "  return;\n"
+        "  done: release();\n",
+        {"a()", "body()", "release()"},
+        set(),
+    ),
+    "only_goto_in_macro_argument": (
+        "  CHK(x, goto done);\n"
+        "  body();\n"
+        "  return;\n"
+        "  done: release();\n",
+        {"body()", "release()"},
+        set(),
+    ),
+    "break_in_macro_argument": (
+        "  while (1) { a(); CHK(x, break); }\n  after();\n",
+        {"a()", "after()"},
+        set(),
+    ),
+    "break_after_call_in_macro_argument": (
+        "  while (1) { a(); CHK(x, b(); break;); body(); }\n  after();\n",
+        {"a()", "body()", "after()"},
+        set(),
+    ),
+    "macro_if_before_return": (
+        "  WHEN(x) return;\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "macro_if_before_indented_goto": (
+        "  WHEN(x)\n    goto done;\n  body();\n  return;\n  done: release();\n",
+        {"body()", "release()"},
+        set(),
+    ),
+    "macro_if_before_break": (
+        "  while (1) { a(); WHEN(x) break; body(); }\n  after();\n",
+        {"a()", "body()", "after()"},
+        set(),
+    ),
+    "macro_loop_block": (
+        "  FOREACH(x) { a(); return; }\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "if_before_macro_if": (
+        "  if (x) WHEN(y) return; else return;\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "bare_name_may_be_break": (
+        "  while (1) { a(); if (x) LEAVE; }\n  after();\n",
+        {"a()", "after()"},
+        set(),
+    ),
+    # Guards: the early return of a USER CODE block still cuts.
+    "return_after_macro_argument_still_cuts": (
+        "  CHK(x, a(); return;);\n"
+        "  /* USER CODE BEGIN 1 */\n"
+        "  body();\n"
+        "  return;\n"
+        "  /* USER CODE END 1 */\n"
+        "  dead();\n",
+        {"a()", "body()"},
+        {"dead()"},
+    ),
+    "return_after_goto_argument_still_cuts": (
+        "  CHK(x, a(); goto done);\n"
+        "  return;\n"
+        "  dead();\n"
+        "  done: release();\n",
+        {"a()", "release()"},
+        {"dead()"},
+    ),
+    "return_after_macro_call_still_cuts": (
+        "  CLK_ENABLE();\n  return;\n  dead();\n",
+        set(),
+        {"dead()"},
+    ),
+    "loop_without_break_still_cuts": (
+        "  while (1) { a(); CHK(x, b(); return;); }\n  dead();\n",
+        {"a()"},
+        {"dead()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_MACRO_FLOW_CASES))
+def test_macro_control_flow_does_not_cut(
+    tmp_path: Path, suffix: str, case: str
+) -> None:
+    body, live, dead = _MACRO_FLOW_CASES[case]
+    targets = _targets_for(
+        tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "}\n"
+    )
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+@pytest.mark.parametrize("macro", ["FOREVER", "ATOMIC"])
+@pytest.mark.parametrize("stop", ["break;", "return;"])
+def test_c_block_after_bare_macro_does_not_cut(
+    tmp_path: Path, macro: str, stop: str
+) -> None:
+    # C only: tree-sitter-cpp reads `NAME { ... }` as a compound literal and
+    # loses the rest of the function body.
+    targets = _targets_for(
+        tmp_path, ".c", f"void f(void) {{\n  {macro} {{ a(); {stop} }}\n  after();\n}}\n"
+    )
+    assert {"a()", "after()"} <= targets
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_labels_cut_off_by_macro_return_keep_call_edges_in_lwip_style(
+    tmp_path: Path, suffix: str
+) -> None:
+    """Shape of lwip_bind() / tcp_listen_with_backlog_and_err()."""
+    targets = _targets_for(
+        tmp_path,
+        suffix,
+        "int f(int s, int *err) {\n"
+        "  int res;\n"
+        "  if (!s) {\n    return -1;\n  }\n"
+        "  LWIP_ERROR(\"f: invalid address\", (s > 1 &&\n"
+        "             s < 9),\n"
+        "             a(); b(); return -1;);\n"
+        "  LWIP_ERROR(\"f: bad state\", s == 2, res = 3; goto done);\n"
+        "  body();\n"
+        "  if (s == 3) {\n    LWIP_ERROR(\"f\", s, a(); return -1;);\n    inside();\n  }\n"
+        "  more();\n"
+        "  return 0;\n"
+        "  dead();\n"
+        "done:\n"
+        "  release();\n"
+        "  return res;\n"
+        "}\n".replace("int f(int s, int *err)", "int f(int s, int *err)"),
+    )
+    assert {"a()", "b()", "body()", "inside()", "more()", "release()"} <= targets
+    assert "dead()" not in targets
+
+
+_LOST_PREPROC_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    # A label right before `#if`: tree-sitter drops the conditional structure.
+    "label_before_if_else": (
+        "  R1:\n#if X\n  a();\n#else\n  return;\n#endif\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+    "label_before_ifdef_elif_else": (
+        "  R1:\n#ifdef X\n  a();\n#elif Y\n  b();\n  return;\n#else\n  body();\n  return;\n"
+        "#endif\n  after();\n",
+        {"b()", "body()", "after()"},
+        set(),
+    ),
+    "dead_label_before_if_stays_dead": (
+        "  return;\n  R1:\n#if X\n  a();\n#else\n  dead();\n#endif\n  after();\n",
+        set(),
+        {"dead()", "after()"},
+    ),
+    # LwIP eap.c: a condition with `#if` inside it.
+    "condition_starts_with_if": (
+        "  while (1) {\n"
+        "    if (\n#if X\n        !x &&\n#endif\n        y) {\n      a();\n      break;\n    }\n"
+        "    body();\n    return;\n  }\n  after();\n",
+        {"a()", "body()", "after()"},
+        set(),
+    ),
+    "condition_ends_with_if": (
+        "  if (x\n#if X\n      && y\n#endif\n      ) {\n    a();\n    return;\n  }\n  after();\n",
+        {"after()"},
+        set(),
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_LOST_PREPROC_CASES))
+def test_conditionals_the_parser_loses_do_not_cut(
+    tmp_path: Path, suffix: str, case: str
+) -> None:
+    body, live, dead = _LOST_PREPROC_CASES[case]
+    targets = _targets_for(
+        tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "}\n"
+    )
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+_OTHER_JUMP_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    "asm_goto_opens_its_labels": (
+        '  asm goto("" : : : : L, M);\n'
+        "  return;\n"
+        "  L: a(); return;\n"
+        "  M: b(); return;\n"
+        "  N: dead();\n",
+        {"a()", "b()"},
+        {"dead()"},
+    ),
+    "dead_asm_goto_opens_nothing": (
+        '  return;\n  asm goto("" : : : : L);\n  L: dead();\n',
+        set(),
+        {"dead()"},
+    ),
+    "computed_goto_expression_ends_fall_through": (
+        "  void *t[1] = { &&L };\n  goto *t[x];\n  dead();\n  L: a();\n",
+        {"a()"},
+        {"dead()"},
+    ),
+    "computed_goto_parenthesized_ends_fall_through": (
+        "  void *p = &&L;\n  goto *(p);\n  dead();\n  L: a();\n",
+        {"a()"},
+        {"dead()"},
+    ),
+    "computed_goto_in_one_arm_only": (
+        "  void *t[1] = { &&L };\n  if (x) goto *t[x];\n  body();\n  return;\n  L: a();\n",
+        {"a()", "body()"},
+        set(),
+    ),
+    # The form asked about in review: a braced case followed by `break`.
+    "braced_case_then_break": (
+        "  while (1) {\n"
+        "    switch (x) {\n"
+        "      case 1:\n"
+        "      case 2: {\n        a();\n      } break;\n"
+        "      default:\n        b();\n        return;\n"
+        "    }\n"
+        "    body();\n"
+        "  }\n"
+        "  dead();\n",
+        {"a()", "b()", "body()"},
+        {"dead()"},
+    ),
+    "braced_case_continue_then_break": (
+        "  for (;; tick()) {\n"
+        "    switch (x) { case 1: { a(); continue; dead(); } break; default: return; }\n"
+        "    body();\n"
+        "  }\n"
+        "  after();\n",
+        {"a()", "tick()", "body()"},
+        {"dead()", "after()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_OTHER_JUMP_CASES))
+def test_other_jump_forms(tmp_path: Path, suffix: str, case: str) -> None:
+    body, live, dead = _OTHER_JUMP_CASES[case]
+    targets = _targets_for(
+        tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "}\n"
+    )
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+def test_c_nested_function_labels_are_its_own(tmp_path: Path) -> None:
+    """GNU nested function: same-named labels stay apart, but a goto to an
+    outer label (non-local goto) opens it."""
+    targets = _targets_for(
+        tmp_path,
+        ".c",
+        "void f(void) {\n"
+        "  __label__ out;\n"
+        "  void nf(void) { if (one) goto out; goto L; L: ; }\n"
+        "  nf();\n"
+        "  return;\n"
+        "  L: dead();\n"
+        "  return;\n"
+        "  out: release();\n"
+        "}\n",
+    )
+    assert "release()" in targets
+    assert "dead()" not in targets
+
+
+def test_cpp_lambda_inside_statement_expression_is_separate(tmp_path: Path) -> None:
+    targets = _targets_for(
+        tmp_path,
+        ".cpp",
+        "void f(void) {\n"
+        "  ({ auto l = [] { return 1; }; l(); });\n"
+        "  after();\n"
+        "  while (1) { ({ auto g = [] { while (1) { break; } }; g(); 1; }); }\n"
+        "  dead();\n"
+        "}\n",
+    )
+    assert "after()" in targets
+    assert "dead()" not in targets
+
+
+def test_statement_expression_dead_calls_are_counted_once(tmp_path: Path, capsys) -> None:
+    """Dead statements of a statement expression in dead code are one warning."""
+    previous = get_c_cpp_unreachable_warnings()
+    set_c_cpp_unreachable_warnings(True)
+    try:
+        _targets_for(
+            tmp_path, ".c", "void f(void) {\n  return;\n  ({ a(); b(); 1; });\n}\n"
+        )
+    finally:
+        set_c_cpp_unreachable_warnings(previous)
+    err = capsys.readouterr().err
+    assert err.count("skipped") == 1
+    assert "skipped 2 call expression(s)" in err
