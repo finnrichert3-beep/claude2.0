@@ -76,6 +76,7 @@ class _SymbolImportFact:
     # function (#5421's second, deferred scenario). JS/TS imports are always
     # module-level, so their facts leave this None and match as before.
     scope_id: str | None = None
+    offset: int | None = None
 
 @dataclass(frozen=True)
 class _SymbolAliasFact:
@@ -121,6 +122,7 @@ class _SymbolUseFact:
     relation: str
     context: str
     line: int
+    offset: int | None = None
 
 @dataclass
 class _SymbolResolutionFacts:
@@ -131,6 +133,17 @@ class _SymbolResolutionFacts:
     star_exports: list[_StarExportFact] = field(default_factory=list)
     namespace_exports: list[_NamespaceExportFact] = field(default_factory=list)
     uses: list[_SymbolUseFact] = field(default_factory=list)
+    python_scope_parents: dict[tuple[Path, str], str] = field(default_factory=dict)
+    python_scope_definitions: dict[tuple[Path, str], set[str]] = field(default_factory=dict)
+    python_scope_globals: dict[tuple[Path, str], set[str]] = field(default_factory=dict)
+    python_scope_nonlocals: dict[tuple[Path, str], set[str]] = field(default_factory=dict)
+    python_scope_events: dict[tuple[Path, str, str], list[tuple[int, str]]] = field(default_factory=dict)
+    python_scope_imports: dict[tuple[Path, str, str, int], tuple[Path, str] | None] = field(default_factory=dict)
+    python_import_regions: dict[tuple[Path, str, str, int], tuple[int, int]] = field(default_factory=dict)
+    python_scope_invocations: dict[tuple[Path, str, str], list[int]] = field(default_factory=dict)
+    python_scope_escapes: dict[tuple[Path, str, str], list[int]] = field(default_factory=dict)
+    python_module_import_offsets: dict[tuple[Path, str], int] = field(default_factory=dict)
+    python_class_import_offsets: set[tuple[Path, int]] = field(default_factory=set)
     # File-to-file submodule imports from `from pkg import submod` (#1146).
     # Each entry is (importing_file, submodule_file, line, local_name) -- local_name
     # is the binding introduced in the importing file: the alias when `from pkg
