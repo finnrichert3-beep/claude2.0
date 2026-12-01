@@ -59,6 +59,7 @@ from graphify.extractors.base import (  # noqa: F401
     set_active_scan_root,
 )
 from graphify.extractors.apex import extract_apex  # noqa: F401
+from graphify.extractors.apexlang import APEXLANG_CORPUS, ApexlangCorpus, DatabaseMirror, extract_apexlang
 from graphify.extractors.bash import extract_bash  # noqa: F401
 from graphify.extractors.blade import extract_blade  # noqa: F401
 from graphify.extractors.cobol import extract_cobol, resolve_cobol_copybook_performs  # noqa: F401
@@ -5321,6 +5322,37 @@ def _is_top_level_function_definition(node: dict) -> bool:
     )
 
 
+def _oracle_reference_outside_scope(
+    edge: dict, stub: dict, candidate: dict, scan_root: Path | None,
+) -> bool:
+    """Avoid replacing an Oracle mirror reference with a same-name object in another schema."""
+    if edge.get("relation") not in {"reads_from", "writes_to", "calls", "foreign_key", "references"}:
+        return False
+    origin = Path(str(edge.get("source_file", "")))
+    origin_suffix = effective_suffix(origin).lower()
+    if origin_suffix == ".apx":
+        source = DatabaseMirror.for_application_file(origin)
+    elif origin_suffix == ".sql":
+        source = DatabaseMirror.for_database_file(origin)
+    else:
+        return False
+    if source.root is None or not candidate.get("source_file"):
+        return False
+    target_file = Path(str(candidate["source_file"]))
+    if effective_suffix(target_file).lower() != ".sql":
+        return True
+    target = DatabaseMirror.for_database_file(target_file)
+    if target.root is None or not target.schema:
+        return True
+    anchor = scan_root or Path()
+    if anchor / source.root != anchor / target.root:
+        return True
+    label = _sql_norm_ident(str(stub.get("label", ""))).split(".")
+    qualified = len(label) == (3 if edge.get("relation") == "calls" else 2)
+    schema = label[0] if qualified else source.schema
+    return not schema or schema.casefold() != target.schema.casefold()
+
+
 def _rewire_unique_stub_nodes(
     nodes: list[dict], edges: list[dict], root: Path | None = None,
 ) -> None:
@@ -5756,7 +5788,7 @@ def _rewire_unique_stub_nodes(
     real_by_id = {node.get("id"): node for node in nodes if node.get("source_file")}
     for stub in stubs:
         stub_id = str(stub.get("id", ""))
-        if not stub_id or not str(stub.get("origin_file", "")).lower().endswith(".sql"):
+        if not stub_id or effective_suffix(str(stub.get("origin_file", ""))).lower() != ".sql":
             continue
         if _lang_family(real_by_id.get(remap.get(stub_id), {}).get("source_file")) not in (None, "sql"):
             del remap[stub_id]  # a same-named definition in another language is not this table
@@ -5857,7 +5889,10 @@ def _rewire_unique_stub_nodes(
                 and _is_cs_file(str(by_id.get(remapped_target, {}).get("source_file", "")))
             ) and not _names_own_builtin_base(
                 edge, str(target), remapped_target
-            ) and not _cross_language_candidate(edge, remapped_target):
+            ) and not _cross_language_candidate(edge, remapped_target) and not (
+                _oracle_reference_outside_scope(edge, by_id.get(target, {}),
+                                                by_id.get(remapped_target, {}), scan_root)
+            ):
                 edge["target"] = remapped_target
                 if target in rust_by_name_only:
                     edge["confidence"] = "INFERRED"
@@ -12256,6 +12291,7 @@ _DISPATCH: dict[str, Any] = {
     ".resource": extract_robot,
     ".cls": extract_apex,
     ".trigger": extract_apex,
+    ".apx": extract_apexlang,
 }
 
 
@@ -12484,11 +12520,18 @@ def _safe_extract_with_xaml_root(extractor, path: Path, root: Path) -> dict:
         set_active_scan_root(previous_root)
 
 
-def _worker_init(language_overrides: dict[str, str]) -> None:
+def _worker_init(
+    language_overrides: dict[str, str], apexlang_corpus: ApexlangCorpus | None = None,
+) -> None:
     """Pool initializer. Under ``spawn`` a worker re-imports the package and
     starts with no overrides; hand it the parent's so `_get_extractor` and the
     cache key agree across processes (#2961)."""
     set_language_overrides(language_overrides)
+    APEXLANG_CORPUS.set(apexlang_corpus)
+
+
+# APEXlang edges depend on sibling mirror files outside the cache's source hash.
+_AST_CACHE_BYPASS_SUFFIXES = _JS_CACHE_BYPASS_SUFFIXES | {".apx"}
 
 
 def _extract_single_file(args: tuple, *, refresh_astro_cache: bool = False) -> tuple[int, dict]:
@@ -12515,8 +12558,8 @@ def _extract_single_file(args: tuple, *, refresh_astro_cache: bool = False) -> t
     root = Path(root_str)
     cache_location = Path(cache_location_str)
     _raise_recursion_limit()
-    suffix = effective_suffix(path)
-    bypass_cache = suffix in _JS_CACHE_BYPASS_SUFFIXES
+    suffix = effective_suffix(path).lower()
+    bypass_cache = suffix in _AST_CACHE_BYPASS_SUFFIXES
 
     # Check cache first (avoid re-extraction)
     if not bypass_cache and not (refresh_astro_cache and suffix == ".astro"):
@@ -12668,11 +12711,13 @@ def _extract_parallel(
     done_count = 0
     failed: list[int] = []  # positions into uncached_work whose future failed
     _PROGRESS_INTERVAL = 100
+    corpus = APEXLANG_CORPUS.get()
+    initargs = (get_language_overrides(), corpus) if corpus is not None else (get_language_overrides(),)
     try:
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=max_workers,
             initializer=_worker_init,
-            initargs=(get_language_overrides(),),
+            initargs=initargs,
         ) as pool:
             futures = {
                 pool.submit(extract_file, item): pos
@@ -12777,7 +12822,7 @@ def _extract_sequential(
         if extractor is None:
             per_file[idx] = {"nodes": [], "edges": []}
             continue
-        bypass_cache = effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
+        bypass_cache = effective_suffix(path).lower() in _AST_CACHE_BYPASS_SUFFIXES
         # XAML boundary anchors on `root` (the corpus), not the cache location.
         result = _safe_extract_with_xaml_root(extractor, path, root)
         # See _extract_single_file: don't cache an anomalous zero-node result (#1666),
@@ -12805,6 +12850,7 @@ def extract(
     resolution_context_edges: list[dict] | None = None,
     release_parse_memo: bool = False,
     refresh_astro_cache: bool = False,
+    apexlang_corpus: list[Path] | None = None,
 ) -> dict:
     """Extract AST nodes and edges from a list of code files.
 
@@ -12850,6 +12896,9 @@ def extract(
             nothing to release.
         refresh_astro_cache: reparse Astro files after a JS/TS resolver input
             changes. Fresh results replace the ordinary per-file AST cache.
+        apexlang_corpus: eligible code paths including unchanged files, for
+            APEXlang application headers and database mirror resolution.
+            Defaults to the extraction batch.
     """
     paths = [Path(p) for p in paths]
     if resolution_context_nodes:
@@ -12967,8 +13016,8 @@ def extract(
             per_file[i] = {"nodes": [], "edges": []}
             no_extractor += 1
             continue
-        suffix = effective_suffix(path)
-        if suffix not in _JS_CACHE_BYPASS_SUFFIXES and not (refresh_astro_cache and suffix == ".astro"):
+        suffix = effective_suffix(path).lower()
+        if suffix not in _AST_CACHE_BYPASS_SUFFIXES and not (refresh_astro_cache and suffix == ".astro"):
             cached = load_cached(path, root, cache_root=cache_location, salt=cache_salt(path))
             if cached is not None:
                 per_file[i] = cached
@@ -13009,20 +13058,31 @@ def extract(
                 flush=True,
             )
             parallel = False
-        ran_parallel = False
-        if parallel and len(uncached_work) >= _PARALLEL_THRESHOLD:
-            refresh_options = {"refresh_astro_cache": True} if refresh_astro_cache else {}
-            ran_parallel = _extract_parallel(
-                uncached_work, per_file, root, max_workers, total, cache_location, **refresh_options
-            )
-        if not ran_parallel:
-            # #2444: only re-extract what the pool didn't finish. A pool that
-            # breaks mid-run has already filled some per_file slots; redoing
-            # the whole batch would throw that work away.
-            _extract_sequential(
-                [(i, p) for (i, p) in uncached_work if per_file[i] is None],
-                per_file, root, total, cache_location,
-            )
+        corpus = None
+        if any(effective_suffix(path).lower() == ".apx" for _, path in uncached_work):
+            corpus_paths = paths if apexlang_corpus is None else apexlang_corpus
+            corpus = ApexlangCorpus(frozenset(
+                Path(os.path.abspath(path))
+                for path in corpus_paths if effective_suffix(path).lower() in {".apx", ".sql"}
+            ))
+        token = APEXLANG_CORPUS.set(corpus)
+        try:
+            ran_parallel = False
+            if parallel and len(uncached_work) >= _PARALLEL_THRESHOLD:
+                refresh_options = {"refresh_astro_cache": True} if refresh_astro_cache else {}
+                ran_parallel = _extract_parallel(
+                    uncached_work, per_file, root, max_workers, total, cache_location, **refresh_options
+                )
+            if not ran_parallel:
+                # #2444: only re-extract what the pool didn't finish. A pool that
+                # breaks mid-run has already filled some per_file slots; redoing
+                # the whole batch would throw that work away.
+                _extract_sequential(
+                    [(i, p) for (i, p) in uncached_work if per_file[i] is None],
+                    per_file, root, total, cache_location,
+                )
+        finally:
+            APEXLANG_CORPUS.reset(token)
 
     # Fill any remaining None slots. With the #2444/#2445 handling above this
     # is unreachable; the error marker keeps any regression loud (and out of
